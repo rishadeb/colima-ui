@@ -1,0 +1,27 @@
+{
+  "name": "colima-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "tauri": "tauri",
+    "icons": "tauri icon assets/app-icon.svg && tauri icon assets/tray-running.svg -o assets/.tray-out -p 44 && cp assets/.tray-out/44x44.png src-tauri/icons/tray-running.png && tauri icon assets/tray-stopped.svg -o assets/.tray-out -p 44 && cp assets/.tray-out/44x44.png src-tauri/icons/tray-stopped.png && rm -rf assets/.tray-out"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "lucide-react": "^1.84.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}
