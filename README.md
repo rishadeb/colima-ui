@@ -9,6 +9,7 @@ The layout is inspired by Podman Desktop, and it uses a green-accented palette w
 - **Dashboard**: status, CPU, memory and disk tiles; VM details (VM type, driver, mount type, Kubernetes, IP); Docker and containerd socket paths; current mounts.
 - **Containers**: talks to the Docker Engine API over the Colima socket.
   - **List** view: name, image, status and ports. Per-row Start / Stop / Restart / Remove (Remove asks for confirmation). A "Show stopped" toggle.
+  - **Logs**: click a container row (or its Logs button) to open a live `docker logs -f` view. Choose how much history to load (last 100 to all lines); stderr is shown in red. It has a filter box, plus timestamp, wrap and follow toggles; scroll up to pause following. Reconnect appears when the stream ends (e.g. the container stopped). Up to 10,000 lines are kept, and Esc returns to the list.
   - **Stats** view: live bars for CPU, memory, disk I/O and network I/O for each running container, updated every 2 s.
 - **Images**: one row per tag (like `docker images`) with ID, age, size and the containers using it, plus a filter box. Delete asks for confirmation and works like `docker rmi` without `-f`: it removes the tag, and removes the image only with its last tag. Docker refuses to delete an image that a container (even a stopped one) still uses. **Prune…** removes dangling images, or, with "All unused images" ticked, every image no container uses (`docker image prune [--all]`).
 - **Volumes**: name (with anonymous and Compose project badges), driver, age, size and the containers using each volume, plus a filter box. Sizes are measured when the page opens and on Refresh, because Docker has to walk every volume to compute them. Remove asks for confirmation first, and Docker refuses while a container still uses the volume. **Prune…** removes unused anonymous volumes, or, with "Include named volumes" ticked, every unused volume (`docker volume prune [--all]`).
@@ -73,6 +74,7 @@ They create throwaway containers named `colima-ui-*`, list them, run stop, start
 | Image prune        | `POST /images/prune` (`filters={"dangling":["false"]}` for all unused) |
 | Volumes            | `GET /volumes`, sizes from `GET /system/df?type=volume`, `DELETE /volumes/{name}` |
 | Volume prune       | `POST /volumes/prune` (`filters={"all":["true"]}` to include named) |
+| Container logs     | `GET /containers/{id}/logs?follow=1&timestamps=1&tail=N`, streamed and demultiplexed (TTY from `GET /containers/{id}/json`) |
 | Container stats    | `GET /containers/{id}/stats?stream=false&one-shot=true`          |
 
 The Docker client is a small HTTP/1.0 client over a Unix socket (`src-tauri/src/docker.rs`), with no extra dependencies.
@@ -98,10 +100,11 @@ src/                       React frontend
   api.ts                   typed command/event wrappers and shared types
   ui.tsx                   card / stat / pill / bar / status-dot widgets
   styles.css               palette (dark default, light variant) and layout
-  views/                   Dashboard, Containers, Stats, Images, Volumes, Settings, Logs
+  views/                   Dashboard, Containers, ContainerLogs, Stats, Images, Volumes, Settings, Logs
 assets/                    icon sources (SVG)
 ```
 
 The backend owns polling: it refreshes every 5 s and emits a `snapshot` event, so the window and the menu bar always agree.
 While the Stats view is visible it also samples container stats every 2 s and emits `stats`.
 `colima start|stop|restart` output streams to the frontend as `log` events.
+Container logs use a per-view Tauri `Channel`: each open log view has its own background thread, which stops when the view closes.
