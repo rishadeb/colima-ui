@@ -1,7 +1,9 @@
-import { Activity, List, Play, RefreshCw, RotateCw, Square, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { Activity, List, Play, RefreshCw, RotateCw, ScrollText, Square, Trash2 } from "lucide-react";
 
 import { api, type Container, type ContainerAction, type Snapshot, type Stats } from "../api";
 import { Card, Dot, EmptyState, Pill } from "../ui";
+import ContainerLogs from "./ContainerLogs";
 import StatsView from "./Stats";
 
 export type ContainersView = "list" | "stats";
@@ -33,7 +35,15 @@ interface Props {
 }
 
 export default function Containers({ snap, view, setView, showAll, toggleShowAll, busy, stats, onAction }: Props) {
+  const [logsFor, setLogsFor] = useState<Container | null>(null);
   const containers = snap.containers;
+
+  if (logsFor) {
+    // Keep showing the logs even if the container disappears from the list.
+    const live = containers.find((c) => c.id === logsFor.id);
+    return <ContainerLogs container={live ?? logsFor} running={live?.running ?? false} onBack={() => setLogsFor(null)} />;
+  }
+
   const running = containers.filter((c) => c.running);
   const stopped = containers.length - running.length;
   const summary = showAll ? `${running.length} running · ${stopped} stopped` : `${running.length} running`;
@@ -71,7 +81,7 @@ export default function Containers({ snap, view, setView, showAll, toggleShowAll
           <div className="actions" />
         </div>
         {containers.map((c) => (
-          <Row key={c.id} c={c} pending={busy[c.id]} onAction={onAction} />
+          <Row key={c.id} c={c} pending={busy[c.id]} onAction={onAction} onLogs={() => setLogsFor(c)} />
         ))}
       </Card>
     );
@@ -112,11 +122,20 @@ function Row({
   c,
   pending,
   onAction,
+  onLogs,
 }: {
   c: Container;
   pending: ContainerAction | undefined;
   onAction: (c: Container, action: ContainerAction) => void;
+  onLogs: () => void;
 }) {
+  const logs = (
+    <button className="btn small" onClick={onLogs} title="View logs">
+      <ScrollText size={12} />
+      Logs
+    </button>
+  );
+
   const btn = (action: ContainerAction, label: string, Icon: typeof Play) => (
     <button className="btn small" onClick={() => onAction(c, action)}>
       <Icon size={12} />
@@ -125,14 +144,21 @@ function Row({
   );
 
   return (
-    <div className="trow body">
+    <div
+      className="trow body clickable"
+      onClick={(e) => {
+        // Buttons handle their own clicks; don't hijack text selection either.
+        if ((e.target as HTMLElement).closest("button")) return;
+        if (window.getSelection()?.toString()) return;
+        onLogs();
+      }}
+      title={`View logs for ${c.name}`}
+    >
       <div className="cell" style={{ flexGrow: COLS[0][1] }}>
         <div className="cname">
           <Dot on={c.running} />
           <div className="cname-text">
-            <span className={`name truncate${c.running ? "" : " dim"}`} title={c.name}>
-              {c.name}
-            </span>
+            <span className={`name link-like truncate${c.running ? "" : " dim"}`}>{c.name}</span>
             <span className="mono small dim truncate selectable">{c.short_id}</span>
           </div>
         </div>
@@ -148,15 +174,20 @@ function Row({
       </div>
       <div className="actions">
         {pending ? (
-          <span className="hint">{PROGRESS[pending]}</span>
+          <>
+            <span className="hint">{PROGRESS[pending]}</span>
+            {logs}
+          </>
         ) : c.running ? (
           <>
+            {logs}
             {btn("stop", "Stop", Square)}
             {btn("restart", "Restart", RotateCw)}
             {btn("remove", "Remove", Trash2)}
           </>
         ) : (
           <>
+            {logs}
             {btn("start", "Start", Play)}
             {btn("remove", "Remove", Trash2)}
           </>

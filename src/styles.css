@@ -471,6 +471,16 @@ code {
   background: var(--surface-hover);
 }
 
+.trow.clickable {
+  cursor: pointer;
+}
+
+.trow.clickable:hover .link-like {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .trow.head {
   font-size: 11px;
   font-weight: 600;
@@ -488,7 +498,7 @@ code {
 }
 
 .actions {
-  width: 236px;
+  width: 310px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -699,4 +709,79 @@ code {
 
 .terminal .placeholder {
   color: color-mix(in srgb, var(--terminal-text) 55%, transparent);
+}
+
+/* ---------------------------------------------------------- container logs */
+
+.logview {
+  height: calc(100vh - 290px);
+  min-height: 240px;
+  overflow: auto;
+  padding: 12px 16px;
+}
+
+.logview.nowrap {
+  white-space: pre;
+  word-break: normal;
+}
+
+.logview > div {
+  padding-left: 8px;
+  border-left: 2px solid transparent;
+}
+
+/* Many programs (PostgreSQL, nginx, Python logging) log everything to stderr,
+   so the stream is only marked, not coloured. */
+.logview .stderr {
+  border-left-color: color-mix(in srgb, var(--terminal-text) 25%, transparent);
+}
+
+.logview .error {
+  color: #f87171;
+}
+
+.logview .warn {
+  color: #fbbf24;
+}
+
+.logview .ts {
+  color: color-mix(in srgb, var(--terminal-text) 50%, transparent);
+}
+
+.live {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.live.on {
+  color: var(--accent);
+}
+
+.live.on::before {
+  content: "●";
+  margin-right: 5px;
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.banner.inline {
+  margin: 0;
 }

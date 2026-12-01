@@ -1,6 +1,6 @@
 // Typed wrappers around the Rust commands and events (src-tauri/src/main.rs).
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type Action = "start" | "stop" | "restart";
@@ -108,6 +108,18 @@ export interface Volume {
   used_by: string[];
 }
 
+export interface LogLine {
+  stream: "stdout" | "stderr";
+  /** RFC 3339 with nanoseconds. */
+  timestamp: string | null;
+  text: string;
+}
+
+export type LogEvent =
+  | { kind: "lines"; lines: LogLine[] }
+  /** The container stopped (`error: null`) or the stream failed. */
+  | { kind: "end"; error: string | null };
+
 export interface ActionDone {
   action: Action;
   error: string | null;
@@ -132,6 +144,14 @@ export const api = {
   removeVolume: (name: string) => invoke<void>("remove_volume", { name }),
   /** Resolves to a summary line. */
   pruneVolumes: (includeNamed: boolean) => invoke<string>("prune_volumes", { includeNamed }),
+  /** Streams logs into `onEvent`; resolves to a session id for stopContainerLogs.
+   *  `tail` = lines of history first, `null` for all. */
+  startContainerLogs: (id: string, tail: number | null, onEvent: (e: LogEvent) => void) => {
+    const channel = new Channel<LogEvent>();
+    channel.onmessage = onEvent;
+    return invoke<number>("start_container_logs", { id, tail, onEvent: channel });
+  },
+  stopContainerLogs: (session: number) => invoke<void>("stop_container_logs", { session }),
   /** Resolves to the path written. */
   saveConfig: (config: VmConfig) => invoke<string>("save_config", { config }),
   hostCpus: () => invoke<number>("host_cpus"),

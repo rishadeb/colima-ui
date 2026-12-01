@@ -446,6 +446,290 @@ pub fn prune_images(socket: &Path, all: bool) -> Result<PruneReport> {
     parse_prune(&request_with_timeout(socket, "POST", &path, SLOW_TIMEOUT)?)
 }
 
+// ------------------------------------------------------------------- logs
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogLine {
+    pub stream: LogStream,
+    /// RFC 3339 with nanoseconds, as Docker sends it.
+    pub timestamp: Option<String>,
+    pub text: String,
+}
+
+/// Turns the raw `/containers/{id}/logs` byte stream into lines.
+///
+/// Non-TTY containers use Docker's multiplexed format: each message is a frame
+/// with an 8-byte header `[stream, 0, 0, 0, size (u32 big-endian)]`. TTY
+/// containers send raw bytes (all stdout). With `timestamps=1` every message
+/// starts with `<RFC 3339> `. Data can arrive split at any byte, so partial
+/// frames and lines are buffered until complete.
+pub struct LogDecoder {
+    tty: bool,
+    /// Undecoded frame bytes (multiplexed mode).
+    frames: Vec<u8>,
+    /// Incomplete line per stream (index = `LogStream as usize`).
+    partial: [Partial; 2],
+}
+
+#[derive(Default)]
+struct Partial {
+    /// Timestamp of the line's first message.
+    ts: Option<String>,
+    buf: Vec<u8>,
+    /// Whether the line's timestamp has been dealt with. In TTY mode the
+    /// prefix can be split across reads, so detection waits for enough bytes.
+    ts_checked: bool,
+}
+
+impl Partial {
+    /// TTY mode: strips a leading timestamp once it can be recognised, i.e.
+    /// once a space arrived, the line ended (`force`), or it's clearly too long.
+    fn resolve_ts(&mut self, force: bool) {
+        if self.ts_checked || (!force && !self.buf.contains(&b' ') && self.buf.len() < 40) {
+            return;
+        }
+        self.ts_checked = true;
+        if let (Some(ts), rest) = split_timestamp(&self.buf) {
+            self.buf = rest.to_vec();
+            self.ts = Some(ts);
+        }
+    }
+}
+
+/// Longest line kept before it is cut, so a runaway line can't eat memory.
+const MAX_LINE: usize = 64 * 1024;
+
+impl LogDecoder {
+    pub fn new(tty: bool) -> Self {
+        Self { tty, frames: Vec::new(), partial: Default::default() }
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Vec<LogLine> {
+        let mut out = Vec::new();
+        if self.tty {
+            self.feed(LogStream::Stdout, data, &mut out);
+            return out;
+        }
+        self.frames.extend_from_slice(data);
+        let mut at = 0;
+        while self.frames.len() - at >= 8 {
+            let header = &self.frames[at..at + 8];
+            let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+            if self.frames.len() - at - 8 < size {
+                break;
+            }
+            // 0 = stdin (only echoed for attached TTYs), 1 = stdout, 2 = stderr.
+            let stream = if header[0] == 2 { LogStream::Stderr } else { LogStream::Stdout };
+            let payload = self.frames[at + 8..at + 8 + size].to_vec();
+            // One frame = one log message, with its own timestamp prefix.
+            let (ts, rest) = split_timestamp(&payload);
+            let p = &mut self.partial[stream as usize];
+            // Long lines arrive as several messages; keep the first timestamp.
+            if p.buf.is_empty() && !p.ts_checked {
+                p.ts = ts;
+            }
+            p.ts_checked = true;
+            self.feed(stream, rest, &mut out);
+            self.end_message(stream);
+            at += 8 + size;
+        }
+        self.frames.drain(..at);
+        out
+    }
+
+    /// Flushes unterminated lines at end of stream.
+    pub fn finish(&mut self) -> Vec<LogLine> {
+        let mut out = Vec::new();
+        for stream in [LogStream::Stdout, LogStream::Stderr] {
+            let p = &mut self.partial[stream as usize];
+            if !p.buf.is_empty() || p.ts.is_some() {
+                p.resolve_ts(true);
+                out.push(line(stream, p.ts.take(), &p.buf));
+            }
+            *p = Partial::default();
+        }
+        out
+    }
+
+    /// Appends bytes and emits every completed line.
+    fn feed(&mut self, stream: LogStream, mut data: &[u8], out: &mut Vec<LogLine>) {
+        let tty = self.tty;
+        let p = &mut self.partial[stream as usize];
+        while !data.is_empty() {
+            let nl = data.iter().position(|&b| b == b'\n');
+            push_capped(&mut p.buf, &data[..nl.unwrap_or(data.len())]);
+            if tty {
+                p.resolve_ts(nl.is_some());
+            }
+            match nl {
+                Some(nl) => {
+                    out.push(line(stream, p.ts.take(), &p.buf));
+                    p.buf.clear();
+                    // Later lines of a multiplexed message carry no timestamp.
+                    p.ts_checked = !tty;
+                    data = &data[nl + 1..];
+                }
+                None => data = &[],
+            }
+        }
+    }
+
+    /// Call when the current multiplexed message is complete, so the next one
+    /// may set a fresh timestamp. (Lines spanning messages keep the first.)
+    fn end_message(&mut self, stream: LogStream) {
+        let p = &mut self.partial[stream as usize];
+        if p.buf.is_empty() {
+            p.ts_checked = false;
+        }
+    }
+}
+
+fn push_capped(buf: &mut Vec<u8>, data: &[u8]) {
+    let room = MAX_LINE.saturating_sub(buf.len());
+    buf.extend_from_slice(&data[..data.len().min(room)]);
+}
+
+fn line(stream: LogStream, timestamp: Option<String>, bytes: &[u8]) -> LogLine {
+    let text = String::from_utf8_lossy(bytes);
+    LogLine { stream, timestamp, text: text.trim_end_matches('\r').to_string() }
+}
+
+/// `"2026-11-30T23:24:28.123456789Z hello"` → `(Some(ts), "hello")`.
+fn split_timestamp(data: &[u8]) -> (Option<String>, &[u8]) {
+    let Some(sp) = data.iter().position(|&b| b == b' ') else { return (None, data) };
+    let head = &data[..sp];
+    let looks_like_ts = head.len() >= 20
+        && head[..4].iter().all(u8::is_ascii_digit)
+        && head[4] == b'-'
+        && head[10] == b'T'
+        && (head.ends_with(b"Z") || head[19..].iter().any(|&b| b == b'+' || b == b'-'));
+    if looks_like_ts {
+        (Some(String::from_utf8_lossy(head).into_owned()), &data[sp + 1..])
+    } else {
+        (None, data)
+    }
+}
+
+/// `GET /containers/{id}/json` → whether the container has a TTY, which
+/// decides the log stream format.
+pub fn container_tty(socket: &Path, id: &str) -> Result<bool> {
+    let body = request(socket, "GET", &format!("/containers/{id}/json"))?;
+    let v: serde_json::Value = serde_json::from_slice(&body).context("unexpected inspect response")?;
+    Ok(v.pointer("/Config/Tty").and_then(serde_json::Value::as_bool).unwrap_or(false))
+}
+
+/// How often batches of lines are handed to `on_lines`.
+const LOG_FLUSH: Duration = Duration::from_millis(100);
+/// Socket read timeout, i.e. how quickly `stop` is noticed.
+const LOG_POLL: Duration = Duration::from_millis(200);
+
+/// Streams a container's logs until the container stops, an error occurs, or
+/// `stop` is set. `tail` = lines of history first (`None` = all). Lines are
+/// delivered in batches, at most every [`LOG_FLUSH`].
+pub fn stream_logs(
+    socket: &Path,
+    id: &str,
+    tail: Option<u32>,
+    stop: &std::sync::atomic::AtomicBool,
+    mut on_lines: impl FnMut(Vec<LogLine>),
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let tty = container_tty(socket, id)?;
+    let tail = tail.map_or_else(|| "all".to_string(), |n| n.to_string());
+    let path = format!("/containers/{id}/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail={tail}");
+
+    let mut stream = UnixStream::connect(socket)
+        .with_context(|| format!("cannot connect to Docker at {}", socket.display()))?;
+    stream.set_read_timeout(Some(LOG_POLL))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    write!(stream, "GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n")?;
+
+    let mut decoder = LogDecoder::new(tty);
+    let mut head: Option<Vec<u8>> = Some(Vec::new()); // until the headers are parsed
+    let mut pending = Vec::new();
+    let mut last_flush = Instant::now();
+    let started = Instant::now();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if head.is_some() && started.elapsed() > TIMEOUT {
+                    bail!("Docker did not answer the logs request");
+                }
+                if !pending.is_empty() && last_flush.elapsed() >= LOG_FLUSH {
+                    on_lines(std::mem::take(&mut pending));
+                    last_flush = Instant::now();
+                }
+                continue;
+            }
+            Err(e) => return Err(e).context("reading container logs"),
+        };
+
+        if n == 0 {
+            // EOF: the container stopped (or wasn't running to begin with).
+            if let Some(h) = head {
+                // Connection closed before/with the headers: let the normal
+                // response parser produce the error.
+                parse_response("GET", &path, &h)?;
+            }
+            pending.extend(decoder.finish());
+            if !pending.is_empty() {
+                on_lines(pending);
+            }
+            return Ok(());
+        }
+
+        let mut data = &buf[..n];
+        if let Some(h) = head.as_mut() {
+            h.extend_from_slice(data);
+            let Some(split) = h.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+            let header_text = String::from_utf8_lossy(&h[..split]).to_ascii_lowercase();
+            let code: u16 = header_text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            if !(200..300).contains(&code) {
+                // Error bodies are small; read the rest and report Docker's message.
+                stream.set_read_timeout(Some(TIMEOUT))?;
+                let mut rest = h.clone();
+                let _ = stream.read_to_end(&mut rest);
+                parse_response("GET", &path, &rest)?;
+                bail!("Docker answered {code} to the logs request");
+            }
+            if header_text.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked")) {
+                bail!("unexpected chunked logs stream from Docker");
+            }
+            let body = h[split + 4..].to_vec();
+            head = None;
+            pending.extend(decoder.push(&body));
+            data = &[];
+        }
+        if !data.is_empty() {
+            pending.extend(decoder.push(data));
+        }
+        if !pending.is_empty() && (last_flush.elapsed() >= LOG_FLUSH || pending.len() >= 2000) {
+            on_lines(std::mem::take(&mut pending));
+            last_flush = Instant::now();
+        }
+    }
+}
+
 // ------------------------------------------------------------------ stats
 
 /// Subset of `GET /containers/{id}/stats` we care about.
@@ -1323,6 +1607,182 @@ mod tests {
     fn encodes_prune_filters() {
         assert_eq!(encode_query(r#"{"all":["true"]}"#), "%7B%22all%22%3A%5B%22true%22%5D%7D");
         assert_eq!(encode_query("a-b_c.d~"), "a-b_c.d~");
+    }
+
+    // ---------------------------------------------------------------- logs
+
+    fn frame(stream: u8, payload: &str) -> Vec<u8> {
+        let mut f = vec![stream, 0, 0, 0];
+        f.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        f.extend_from_slice(payload.as_bytes());
+        f
+    }
+
+    const TS: &str = "2026-11-30T23:24:28.123456789Z";
+
+    fn ll(stream: LogStream, ts: Option<&str>, text: &str) -> LogLine {
+        LogLine { stream, timestamp: ts.map(str::to_owned), text: text.into() }
+    }
+
+    #[test]
+    fn decodes_multiplexed_frames_with_timestamps() {
+        let mut d = LogDecoder::new(false);
+        let mut data = frame(1, &format!("{TS} hello\n"));
+        data.extend(frame(2, &format!("{TS} oops\r\n")));
+        data.extend(frame(0, &format!("{TS} echoed\n")));
+        assert_eq!(
+            d.push(&data),
+            vec![
+                ll(LogStream::Stdout, Some(TS), "hello"),
+                ll(LogStream::Stderr, Some(TS), "oops"),
+                ll(LogStream::Stdout, Some(TS), "echoed"),
+            ]
+        );
+        assert!(d.finish().is_empty());
+    }
+
+    #[test]
+    fn frames_split_at_every_byte_still_decode() {
+        let mut data = frame(1, &format!("{TS} first\n"));
+        data.extend(frame(2, &format!("{TS} second\n")));
+        let mut d = LogDecoder::new(false);
+        let lines: Vec<LogLine> = data.chunks(1).flat_map(|b| d.push(b)).collect();
+        assert_eq!(
+            lines,
+            vec![ll(LogStream::Stdout, Some(TS), "first"), ll(LogStream::Stderr, Some(TS), "second")]
+        );
+    }
+
+    #[test]
+    fn long_line_across_messages_keeps_first_timestamp() {
+        let later = "2026-11-30T23:24:29.000000000Z";
+        let mut d = LogDecoder::new(false);
+        let mut data = frame(1, &format!("{TS} part one, "));
+        data.extend(frame(1, &format!("{later} part two\n")));
+        assert_eq!(d.push(&data), vec![ll(LogStream::Stdout, Some(TS), "part one, part two")]);
+    }
+
+    #[test]
+    fn interleaved_streams_keep_separate_partial_lines() {
+        let mut d = LogDecoder::new(false);
+        let mut data = frame(1, &format!("{TS} out-a "));
+        data.extend(frame(2, &format!("{TS} err\n")));
+        data.extend(frame(1, &format!("{TS} out-b\n")));
+        assert_eq!(
+            d.push(&data),
+            vec![ll(LogStream::Stderr, Some(TS), "err"), ll(LogStream::Stdout, Some(TS), "out-a out-b")]
+        );
+    }
+
+    #[test]
+    fn finish_flushes_unterminated_line() {
+        let mut d = LogDecoder::new(false);
+        assert!(d.push(&frame(1, &format!("{TS} no newline"))).is_empty());
+        assert_eq!(d.finish(), vec![ll(LogStream::Stdout, Some(TS), "no newline")]);
+        assert!(d.finish().is_empty(), "flushed only once");
+    }
+
+    #[test]
+    fn several_lines_in_one_message() {
+        let mut d = LogDecoder::new(false);
+        let lines = d.push(&frame(1, &format!("{TS} a\nb\n")));
+        assert_eq!(lines, vec![ll(LogStream::Stdout, Some(TS), "a"), ll(LogStream::Stdout, None, "b")]);
+    }
+
+    #[test]
+    fn decodes_raw_tty_stream() {
+        let mut d = LogDecoder::new(true);
+        let raw = format!("{TS} prompt> ls\r\n{TS} file.txt\r\n{TS} partial");
+        let lines: Vec<LogLine> = raw.as_bytes().chunks(7).flat_map(|c| d.push(c)).collect();
+        assert_eq!(
+            lines,
+            vec![ll(LogStream::Stdout, Some(TS), "prompt> ls"), ll(LogStream::Stdout, Some(TS), "file.txt")]
+        );
+        assert_eq!(d.finish(), vec![ll(LogStream::Stdout, Some(TS), "partial")]);
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_not_fatal() {
+        let mut d = LogDecoder::new(false);
+        let mut f = vec![1, 0, 0, 0, 0, 0, 0, 4];
+        f.extend_from_slice(&[b'a', 0xff, b'b', b'\n']);
+        assert_eq!(d.push(&f), vec![ll(LogStream::Stdout, None, "a\u{fffd}b")]);
+    }
+
+    #[test]
+    fn runaway_lines_are_capped() {
+        let mut d = LogDecoder::new(true);
+        let big = "x".repeat(MAX_LINE + 100);
+        d.push(big.as_bytes());
+        let lines = d.push(b"\n");
+        assert_eq!(lines[0].text.len(), MAX_LINE);
+    }
+
+    #[test]
+    fn splits_only_real_timestamps() {
+        assert_eq!(split_timestamp(format!("{TS} x").as_bytes()), (Some(TS.to_string()), &b"x"[..]));
+        let offset = "2026-11-30T23:24:28.123+01:00";
+        assert_eq!(split_timestamp(format!("{offset} y").as_bytes()).0.as_deref(), Some(offset));
+        assert_eq!(split_timestamp(b"GET /health 200").0, None);
+        assert_eq!(split_timestamp(b"2026 was a good year").0, None);
+        assert_eq!(split_timestamp(b"nospace").0, None);
+    }
+
+    /// Streams a real container's stdout and stderr, then stops via the flag.
+    #[test]
+    #[ignore]
+    fn streams_real_container_logs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = std::env::var("HOME").unwrap();
+        let sock = PathBuf::from(home).join(".colima/default/docker.sock");
+        let out = std::process::Command::new("docker")
+            .args(["run", "-d", "--rm", "--name", "colima-ui-logs", "alpine:latest", "sh", "-c",
+                   "echo out-1; echo err-1 >&2; sleep 1; echo out-2; sleep 300"])
+            .output()
+            .unwrap();
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!id.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let stop = AtomicBool::new(false);
+        let mut seen: Vec<LogLine> = Vec::new();
+        let started = std::time::Instant::now();
+        stream_logs(&sock, &id, None, &stop, |lines| {
+            seen.extend(lines);
+            if seen.iter().any(|l| l.text == "out-2") || started.elapsed() > Duration::from_secs(10) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        let _ = container_action(&sock, &id, ContainerAction::Remove);
+
+        // stdout and stderr are separate pipes, so only per-stream order is guaranteed.
+        let of = |stream| seen.iter().filter(|l| l.stream == stream).map(|l| l.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(of(LogStream::Stdout), ["out-1", "out-2"]);
+        assert_eq!(of(LogStream::Stderr), ["err-1"]);
+        assert!(seen.iter().all(|l| l.timestamp.is_some()));
+    }
+
+    /// A TTY container's raw stream, ending on its own when the container exits.
+    #[test]
+    #[ignore]
+    fn streams_tty_container_until_exit() {
+        use std::sync::atomic::AtomicBool;
+        let home = std::env::var("HOME").unwrap();
+        let sock = PathBuf::from(home).join(".colima/default/docker.sock");
+        let out = std::process::Command::new("docker")
+            .args(["run", "-d", "-t", "--name", "colima-ui-tty", "alpine:latest", "sh", "-c",
+                   "echo one; echo two >&2; sleep 1"])
+            .output()
+            .unwrap();
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!id.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(container_tty(&sock, &id).unwrap());
+
+        let mut seen = Vec::new();
+        stream_logs(&sock, &id, Some(100), &AtomicBool::new(false), |l| seen.extend(l)).unwrap();
+        let _ = container_action(&sock, &id, ContainerAction::Remove);
+        let texts: Vec<_> = seen.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two"], "TTY merges stderr into stdout");
     }
 
     #[test]

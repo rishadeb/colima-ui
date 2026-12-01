@@ -12,11 +12,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::colima::{self, Action, Profile, Status, VmConfig};
@@ -264,6 +266,7 @@ impl AppState {
 pub fn init(app: &AppHandle) {
     let (refresh_tx, refresh_rx) = mpsc::channel();
     let (stats_tx, stats_rx) = mpsc::channel();
+    app.manage(LogSessions::default());
     app.manage(AppState {
         inner: Mutex::new(Inner::default()),
         refresh_tx: refresh_tx.clone(),
@@ -544,6 +547,75 @@ pub fn prune_images(app: &AppHandle, all: bool) -> Result<String, String> {
     docker::prune_images(&socket, all)
         .map(|r| r.images_summary())
         .map_err(|e| format!("{e:#}"))
+}
+
+// ------------------------------------------------------- container logs
+
+/// Messages on a log stream's channel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum LogEvent {
+    Lines { lines: Vec<docker::LogLine> },
+    /// The stream is over: the container stopped (`error: None`) or it failed.
+    End { error: Option<String> },
+}
+
+/// Open log streams: session id → stop flag.
+#[derive(Default)]
+pub struct LogSessions {
+    next: AtomicU64,
+    open: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+/// Starts streaming a container's logs into `channel` on a background thread.
+/// Returns the session id for [`stop_container_logs`].
+pub fn start_container_logs(
+    app: &AppHandle,
+    id: String,
+    tail: Option<u32>,
+    channel: Channel<LogEvent>,
+) -> Result<u64, String> {
+    let socket = app.state::<AppState>().running_docker_socket()?;
+    let sessions = app.state::<LogSessions>();
+    let session = sessions.next.fetch_add(1, Ordering::Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    sessions.open.lock().unwrap_or_else(|e| e.into_inner()).insert(session, stop.clone());
+
+    let handle = app.clone();
+    std::thread::Builder::new()
+        .name(format!("logs-{session}"))
+        .spawn(move || {
+            let result = docker::stream_logs(&socket, &id, tail, &stop, |lines| {
+                // The page went away (reload, closed view): stop reading.
+                if channel.send(LogEvent::Lines { lines }).is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            });
+            if !stop.load(Ordering::Relaxed) {
+                let _ = channel.send(LogEvent::End { error: result.err().map(|e| format!("{e:#}")) });
+            }
+            handle
+                .state::<LogSessions>()
+                .open
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session);
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+/// Stops a log stream; it ends within the socket poll interval (~200 ms).
+pub fn stop_container_logs(app: &AppHandle, session: u64) {
+    if let Some(stop) = app
+        .state::<LogSessions>()
+        .open
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&session)
+    {
+        stop.store(true, Ordering::Relaxed);
+    }
 }
 
 pub fn save_config(app: &AppHandle, config: &VmConfig) -> Result<String, String> {

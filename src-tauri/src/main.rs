@@ -97,6 +97,22 @@ async fn prune_images(app: AppHandle, all: bool) -> Result<String, String> {
     blocking(move || state::prune_images(&app, all)).await
 }
 
+/// Streams a container's logs over `on_event`; returns a session id.
+#[tauri::command]
+fn start_container_logs(
+    app: AppHandle,
+    id: String,
+    tail: Option<u32>,
+    on_event: tauri::ipc::Channel<state::LogEvent>,
+) -> Result<u64, String> {
+    state::start_container_logs(&app, id, tail, on_event)
+}
+
+#[tauri::command]
+fn stop_container_logs(app: AppHandle, session: u64) {
+    state::stop_container_logs(&app, session);
+}
+
 /// Returns the path written.
 #[tauri::command]
 fn save_config(app: AppHandle, config: VmConfig) -> Result<String, String> {
@@ -127,6 +143,8 @@ fn main() {
             list_volumes,
             remove_volume,
             prune_volumes,
+            start_container_logs,
+            stop_container_logs,
             save_config,
             host_cpus,
         ])
