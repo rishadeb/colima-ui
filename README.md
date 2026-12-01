@@ -3,6 +3,10 @@
 A native macOS desktop app for administering [Colima](https://github.com/abiosoft/colima), built with [Tauri 2](https://v2.tauri.app/): a Rust backend and a React + TypeScript frontend.
 The layout is inspired by Podman Desktop, and it uses a green-accented palette with dark mode as the default and a light mode toggle.
 
+![Colima UI: Dashboard, Containers, Images, Volumes, Settings and Logs](docs/colima-ui-tabs.gif)
+
+*A quick tour of the tabs ([MP4 version](docs/colima-ui-tabs.mp4)).*
+
 ## Features
 
 - **Header**: profile switcher, VM status, Start / Stop / Restart, Refresh. Status refreshes every 5 s.
